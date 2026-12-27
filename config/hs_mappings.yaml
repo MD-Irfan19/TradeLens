@@ -1,0 +1,194 @@
+# TradeLens HS Classification Compatibility & Regime Rules (Phase 1.5 Deliverable)
+# Sources:
+# - docs/reports/HS_CLASSIFICATION_COMPATIBILITY.md
+# - docs/reports/GLOBAL_EXPORT_COVERAGE_SUMMARY.md
+# - scripts/check_reconciliation.py
+#
+# Strict Rules:
+# - Always preserve original cmdCode and classificationCode on every Bronze and Silver row.
+# - Never invent cross-regime mappings where WCO correlation tables contain 1:n or m:n ex-code flows.
+# - Never combine pre-2017 and post-2017 HS 8542 totals into a single undifferentiated time series.
+
+version: '1.0'
+phase: Phase 1.5
+years: 2015-2023
+source_reports:
+  compatibility_report: docs/reports/HS_CLASSIFICATION_COMPATIBILITY.md
+  coverage_summary: docs/reports/GLOBAL_EXPORT_COVERAGE_SUMMARY.md
+
+classification_editions:
+  H2: HS 2002
+  H3: HS 2007
+  H4: HS 2012
+  H5: HS 2017
+  H6: HS 2022
+
+official_sources:
+  - name: UNSD Classifications on Economic Statistics
+    url: https://unstats.un.org/unsd/classifications/Econ
+  - name: WCO HS Nomenclature 2022 Correlation Tables (HS 2017-2022 and earlier)
+    url: http://www.wcoomd.org/en/topics/nomenclature/instrument-and-tools/hs-nomenclature-2022-edition/correlation-tables-hs-2017-2022.aspx
+  - name: World Bank / UNSD WITS Product Concordances
+    url: https://wits.worldbank.org/
+
+global_rules:
+  preserve_original_cmd_code: true
+  preserve_original_classification_code: true
+  allow_cross_regime_pooling: false
+  preserve_flag_fields:
+    - isReported
+    - isAggregate
+    - legacyEstimationFlag
+    - isQtyEstimated
+    - isNetWgtEstimated
+  flag_interpretation:
+    isReported_false: Standard on 2017-2023 World-partner (partnerCode=0, customsCode=C00, motCode=0) rows; not an indicator of invalidity.
+    isAggregate_true: Indicates aggregated summary observation; keep separated from bilateral rows to prevent double counting, never auto-discard.
+    legacyEstimationFlag:
+      0: No estimation
+      2: Quantity estimated
+      4: Net weight estimated
+      6: Both quantity and net weight estimated
+
+regimes:
+  H2_H6_1TO1:
+    classification_codes: [H2, H3, H4, H5, H6]
+    scope_relationship: 1:1
+    cross_regime_merge_allowed: false
+    description: Exact 1:1 international product continuity across HS 2002 through HS 2022.
+
+  H2_H6_4DIGIT_HEADING:
+    classification_codes: [H2, H3, H4, H5, H6]
+    scope_relationship: 1:1_heading_level
+    cross_regime_merge_allowed: false
+    description: Closed 4-digit heading continuity across HS 2002 through HS 2022; internal 6-digit subheading consolidations do not leave the heading.
+
+  8542_H2_LEGACY:
+    classification_codes: [H2]
+    scope_relationship: m:n_with_exits
+    cross_regime_merge_allowed: false
+    description: Pre-2007 architecture-based heading including 8542.70 (micro-assemblies, exited in H3) and 8542.90 partial split into ex 8523.52. Incompatible with H3/H4 and H5/H6.
+
+  8542_PRE2017_H3_H4:
+    classification_codes: [H3, H4]
+    scope_relationship: 1:1_within_regime
+    cross_regime_merge_allowed: false
+    description: Pre-2017 functional subheadings (8542.31/32/33/39/90) excluding HS 2017 MCO expansion. Compatible between H3 and H4; incompatible with H2 and H5/H6.
+
+  8542_POST2017_H5_H6:
+    classification_codes: [H5, H6]
+    scope_relationship: 1:1_within_regime
+    cross_regime_merge_allowed: false
+    description: Post-2017 regime expanded under Chapter 85 Note 9(b)(iv) to absorb Multi-Component Integrated Circuits (MCOs). Compatible between H5 and H6; primary basis for 2019-2023 analytics.
+
+commodities:
+  '151211':
+    target_regime: H2_H6_1TO1
+    compatible_editions: [H2, H3, H4, H5, H6]
+    excluded_editions: []
+    expected_status_all_years: compatible_1to1
+    cross_regime_mappings: []
+    caveats: []
+
+  '151219':
+    target_regime: H2_H6_1TO1
+    compatible_editions: [H2, H3, H4, H5, H6]
+    excluded_editions: []
+    expected_status_all_years: compatible_1to1
+    cross_regime_mappings: []
+    caveats: []
+
+  '2709':
+    target_regime: H2_H6_1TO1
+    compatible_editions: [H2, H3, H4, H5, H6]
+    excluded_editions: []
+    expected_status_all_years: compatible_1to1
+    cross_regime_mappings: []
+    caveats: []
+
+  '3102':
+    target_regime: H2_H6_4DIGIT_HEADING
+    compatible_editions: [H2, H3, H4, H5, H6]
+    excluded_editions: []
+    expected_status_all_years: compatible_4digit_H2_H6
+    cross_regime_mappings: []
+    internal_subheading_caveat:
+      merged_from: '3102.70'
+      merged_into: '3102.90'
+      effective_edition: H3
+      relationship: n:1_internal_to_heading
+      note: Subheading 3102.70 (Calcium cyanamide) was deleted in HS 2007 and merged into 3102.90 (Other); 4-digit heading 3102 totals remain continuous across H2-H6.
+    caveats:
+      - H2 data in 2015-2018 (PHL, BRB, LBY, TLS; <=0.3380% annual value) is valid at the 4-digit heading level.
+      - Chapter 31 Note 2 / Note 4 clarify boundaries with 3105 for mixed or tableted retail forms <=10 kg without leaving 4-digit heading continuity.
+
+  '3105':
+    target_regime: H2_H6_4DIGIT_HEADING
+    compatible_editions: [H2, H3, H4, H5, H6]
+    excluded_editions: []
+    expected_status_all_years: compatible_4digit_H2_H6
+    cross_regime_mappings: []
+    caveats:
+      - H2 data in 2015-2018 (BRB, PHL, LBY; <=0.0167% annual value) is valid at the 4-digit heading level.
+      - Chapter 31 Note boundary refinements with 3102 do not introduce cross-heading concordance gaps at the 4-digit level.
+
+  '8542':
+    primary_selection_regime: 8542_POST2017_H5_H6
+    primary_selection_window: 2019-2023
+    cross_regime_mappings: []
+    separation_policy: Keep 8542_H2_LEGACY, 8542_PRE2017_H3_H4, and 8542_POST2017_H5_H6 strictly separate; retain incompatible rows flagged in Silver rather than silently dropping or pooling.
+    edition_to_regime:
+      H2: 8542_H2_LEGACY
+      H3: 8542_PRE2017_H3_H4
+      H4: 8542_PRE2017_H3_H4
+      H5: 8542_POST2017_H5_H6
+      H6: 8542_POST2017_H5_H6
+    yearly_rules:
+      2015:
+        active_regime: 8542_PRE2017_H3_H4
+        compatible_editions: [H3, H4]
+        incompatible_editions: [H2]
+        hs_status: pre2017_H3_H4 (H2 excluded)
+      2016:
+        active_regime: 8542_PRE2017_H3_H4
+        compatible_editions: [H3, H4]
+        incompatible_editions: [H2]
+        hs_status: pre2017_H3_H4 (H2 excluded)
+      2017:
+        active_regime: 8542_POST2017_H5_H6
+        compatible_editions: [H5]
+        incompatible_editions: [H2, H3, H4]
+        hs_status: split_regime_transition_2017
+        note: 53 of 151 global exporters (16.7114% of observed export value, including SGP and PHL) reported H2/H3/H4 during the 2017 MCO scope transition.
+      2018:
+        active_regime: 8542_POST2017_H5_H6
+        compatible_editions: [H5]
+        incompatible_editions: [H2, H3, H4]
+        hs_status: post2017_H5_H6 (minor legacy)
+        note: Residual legacy share 2.2509%, including PHL in H4 before PHL adopted H5 in 2019.
+      2019:
+        active_regime: 8542_POST2017_H5_H6
+        compatible_editions: [H5]
+        incompatible_editions: [H3, H4]
+        hs_status: post2017_H5_H6 (primary)
+      2020:
+        active_regime: 8542_POST2017_H5_H6
+        compatible_editions: [H5]
+        incompatible_editions: [H4]
+        hs_status: post2017_H5_H6 (primary)
+      2021:
+        active_regime: 8542_POST2017_H5_H6
+        compatible_editions: [H5, H6]
+        incompatible_editions: [H3, H4]
+        hs_status: post2017_H5_H6 (primary)
+      2022:
+        active_regime: 8542_POST2017_H5_H6
+        compatible_editions: [H5, H6]
+        incompatible_editions: [H3, H4]
+        hs_status: post2017_H5_H6 (primary)
+      2023:
+        active_regime: 8542_POST2017_H5_H6
+        compatible_editions: [H5, H6]
+        incompatible_editions: [H3, H4]
+        hs_status: post2017_H5_H6 (primary)
+    bilateral_reconciliation_rule: Flag any importer-exporter pair whose HS regimes differ (e.g., PHL 2015-2018 vs IND, SGP 2017 vs IND) as regime_mismatch rather than forcing reconciliation across the MCO break.

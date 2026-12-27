@@ -1,0 +1,94 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tradelens"
+version = "0.1.0"
+description = "Global trade dependency analytics and supply disruption simulation platform"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # HTTP & retry
+    "httpx>=0.27.2",
+    "tenacity>=8.5.0",
+    # Data manipulation, columnar I/O & numerics
+    "pandas>=2.2.2,<3.0",
+    "pyarrow>=15.0.0",
+    "numpy>=2.0,<3.0",
+    "scipy>=1.14",
+    # Batch processing
+    "pyspark>=4.1.2,<4.2",
+    # Config & validation
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0.1",
+    "pydantic>=2.9,<3.0",
+    "pydantic-settings>=2.5",
+    "pandera[pandas,pyspark]>=0.35.0",
+    # Database & migrations
+    "sqlalchemy>=2.0,<3.0",
+    "psycopg[binary]>=3.2",
+    "alembic>=1.13",
+    # API
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=5.0",
+    "hypothesis>=6.100",
+    "respx>=0.22.0",
+    "pytest-playwright>=0.5",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-PyYAML>=6.0",
+    "pre-commit>=4.0",
+    "jupyter>=1.1",
+    "pip-tools>=7.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tradelens*"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["tradelens"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-m 'not spark and not e2e' --strict-markers -ra"
+markers = [
+    "slow: tests that take longer than normal unit tests",
+    "spark: tests requiring a local PySpark session",
+    "integration: tests integrating multiple modules or PostgreSQL",
+    "e2e: Playwright browser end-to-end smoke tests",
+]
+
+[tool.coverage.run]
+source = ["src/tradelens"]
+branch = true
+omit = ["src/tradelens/database/migrations/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+files = ["src/tradelens/simulation", "src/tradelens/analytics"]
+warn_unused_configs = true
+warn_return_any = true
+disallow_untyped_defs = true
+ignore_missing_imports = true

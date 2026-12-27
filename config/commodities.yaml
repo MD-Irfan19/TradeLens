@@ -1,0 +1,109 @@
+# TradeLens Core Commodity Registry (Phase 1.5 Deliverable)
+# Aligned with docs/PROJECT_OVERVIEW.md (Section 7), docs/IMPLEMENTATION_PLAN.md (Section 6),
+# config/reporters.yaml, and docs/reports/GLOBAL_EXPORT_COVERAGE_SUMMARY.md.
+#
+# Notes:
+# - Original HS codes and UN Comtrade classificationCode values are always preserved in Bronze/Silver.
+# - HS 8542 underwent a structural scope break in HS 2017 (H5) absorbing Multi-Component Integrated
+#   Circuits (MCOs); candidate exporter selection is anchored to 2019-2023 (H5/H6), while earlier
+#   regimes (2015-2016 H3/H4, 2017 split transition, 2018 minor legacy) are kept strictly separate.
+# - HS 3102 has closed 4-digit heading continuity (H2-H6); subheading 3102.70 merged internally into
+#   3102.90 in HS 2007 (H3) without cross-heading leakage.
+
+version: '1.0'
+phase: Phase 1.5
+years: 2015-2023
+source_reports:
+  coverage_summary: docs/reports/GLOBAL_EXPORT_COVERAGE_SUMMARY.md
+  compatibility_report: docs/reports/HS_CLASSIFICATION_COMPATIBILITY.md
+  selected_reporters: config/reporters.yaml
+
+commodities:
+  - code: '151211'
+    level: 6
+    description: Sunflower-seed or safflower-seed oil, crude
+    role: backtest_primary
+    hs_regime: H2_H6_1TO1
+    selection_window: 2015-2023
+    selected_exporter_count: 12
+    flags:
+      - backtest_case
+    notes: Full 2015-2023 6-digit UN Comtrade coverage verified; 1:1 WCO scope continuity H2-H6. Fallback heading 1512 is not required.
+
+  - code: '151219'
+    level: 6
+    description: Sunflower-seed or safflower-seed oil, other than crude
+    role: backtest_primary
+    hs_regime: H2_H6_1TO1
+    selection_window: 2015-2023
+    selected_exporter_count: 29
+    flags:
+      - backtest_case
+    notes: Full 2015-2023 6-digit UN Comtrade coverage verified; 1:1 WCO scope continuity H2-H6. Fallback heading 1512 is not required.
+
+  - code: '3102'
+    level: 4
+    description: Mineral or chemical fertilizers, nitrogenous
+    role: core_strategic
+    hs_regime: H2_H6_4DIGIT_HEADING
+    selection_window: 2015-2023
+    selected_exporter_count: 40
+    flags:
+      - geopolitical_concentration
+      - hs_3102_70_internal_merge_caveat
+    notes: Closed 4-digit heading continuity across H2-H6. Subheading 3102.70 (Calcium cyanamide) was deleted in HS 2007 (H3) and merged internally (n:1) into 3102.90 without moving trade outside heading 3102.
+
+  - code: '3105'
+    level: 4
+    description: Mineral or chemical fertilizers, mixed (two or three elements)
+    role: core_strategic
+    hs_regime: H2_H6_4DIGIT_HEADING
+    selection_window: 2015-2023
+    selected_exporter_count: 31
+    flags:
+      - geopolitical_concentration
+      - chapter_31_note_boundary_refinements
+    notes: Closed 4-digit heading continuity across H2-H6, with periodic Chapter 31 Note clarifications governing boundary cases with heading 3102.
+
+  - code: '2709'
+    level: 4
+    description: Petroleum oils and oils obtained from bituminous minerals, crude
+    role: stress_case_capacity_proxy
+    hs_regime: H2_H6_1TO1
+    selection_window: 2015-2023
+    selected_exporter_count: 23
+    flags:
+      - hard_case_divertible_export
+      - non_reporting_exporter_gaps
+    notes: "Full 1:1 continuity H2-H6. Major bilateral limitation: Saudi Arabia (SAU), Iraq (IRQ), Kuwait (KWT), and Oman (OMN) lack exporter-side reports across 2015-2023, and RUS/DZA/LBY cease exporter-side reporting in 2022-2023."
+
+  - code: '8542'
+    level: 4
+    description: Electronic integrated circuits
+    role: data_quality_showcase
+    hs_regime: 8542_POST2017_H5_H6
+    selection_window: 2019-2023
+    historical_windows:
+      - 2015-2016 (8542_PRE2017_H3_H4)
+      - 2017 (split_regime_transition_2017)
+      - 2018 (post2017_H5_H6 minor legacy)
+    selected_exporter_count: 10
+    flags:
+      - reexport_hubs
+      - partner_coding_issues
+      - statistical_territory_s19
+      - hs_2017_mco_regime_break
+    notes: Pre-2017 (H2, H3+H4) and post-2017 (H5+H6 MCO-expanded) regimes must never be pooled. Primary candidate exporter selection is anchored to 2019-2023 (H5/H6); 2015-2018 remain separate historical observations.
+
+fallbacks:
+  edible_oil_heading:
+    code: '1512'
+    activated: false
+    rationale: Phase 1 verified 2015-2023 coverage for both 6-digit codes 151211 and 151219; broader heading 1512 (which also includes cottonseed oil) is not needed.
+
+optional:
+  - code: '1511'
+    level: 4
+    description: Palm oil and its fractions
+    status: optional_extension_deferred
+    rationale: Listed in PROJECT_OVERVIEW.md Section 7 for cross-commodity substitution context; excluded from Phase 1 core ingestion budget.
