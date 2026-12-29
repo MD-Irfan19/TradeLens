@@ -1,0 +1,67 @@
+# TradeLens Phase 2 Global Data Ingestion Configuration
+# Reuses authoritative Phase 1 registries (do not duplicate reporter/commodity lists here):
+# - config/reporters.yaml
+# - config/commodities.yaml
+# - config/hs_mappings.yaml
+
+version: '1.0'
+phase: Phase 2
+
+references:
+  reporters: config/reporters.yaml
+  commodities: config/commodities.yaml
+  hs_mappings: config/hs_mappings.yaml
+
+scope:
+  years: [2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023]
+  # null uses all primary + additional importers defined in config/reporters.yaml (IND, CHN, USA, DEU, JPN, BRA)
+  importers: null
+  # null uses all 6 active commodities defined in config/commodities.yaml
+  commodities: null
+
+sources:
+  comtrade:
+    enabled: true
+    endpoint_url: https://comtradeapi.un.org/data/v1/get/C/A/HS
+    request_patterns:
+      - global_exporter_world
+      - exporter_to_importer
+      - importer_bilateral
+    customs_code: C00
+    mot_code: 0
+    partner2_code: 0
+    include_desc: true
+    # UN Comtrade /C/A/HS ignores offset pagination; every slice must stay < 500 records.
+    max_records: 500
+    max_pages: 1
+    fail_on_truncation: true
+    rate_limit_seconds: 1.0
+    daily_call_limit: 450
+    max_retries: 3
+    timeout_seconds: 30.0
+
+  world_bank:
+    enabled: true
+    base_url: https://api.worldbank.org/v2
+    # Documented supplementary macro context (PROJECT_OVERVIEW.md Section 8.2)
+    indicators:
+      - NY.GDP.MKTP.CD   # GDP (current US$)
+      - NY.GDP.PCAP.CD   # GDP per capita (current US$)
+      - SP.POP.TOTL      # Population, total
+      - NE.TRD.GNFS.ZS   # Trade (% of GDP)
+    per_page: 1000
+    max_pages: 10
+    rate_limit_seconds: 0.5
+    max_retries: 3
+    timeout_seconds: 30.0
+    exclude_entity_types:
+      - statistical_territory
+    batch_size: 75
+
+storage:
+  comtrade_bronze_subdir: bronze/comtrade
+  world_bank_bronze_subdir: bronze/world_bank
+  checkpoint_path: cache/ingestion_checkpoints.json
+  lock_path: cache/ingestion.lock
+  call_state_path: cache/comtrade_daily_calls.json
+  summaries_dir: cache/ingestion_runs

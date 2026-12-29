@@ -1,4 +1,4 @@
-"""Minimal Phase 1 UN Comtrade API client with rate limiting, retries, and call tracking."""
+"""UN Comtrade API v1 client with rate limiting, retries, call tracking, and Bronze archival."""
 
 import json
 import logging
@@ -34,15 +34,71 @@ from tradelens.ingestion.archive import (
     atomic_write_json,
     compute_request_hash,
     sanitize_params,
+    summarize_comtrade_records,
 )
 
 logger = logging.getLogger("tradelens.ingestion.comtrade")
 _SINGLE_YEAR_PATTERN = re.compile(r"^\d{4}$")
+_VALID_FLOW_CODES = frozenset({"M", "X", "RM", "RX"})
 _UNADVERTISED_PAGE_CAP_PROBE = 500
 
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def build_comtrade_query_params(
+    *,
+    cmd_code: str,
+    period: int | str,
+    flow_code: str = "M",
+    reporter_code: int | str | None = None,
+    partner_code: int | str | None = 0,
+    partner2_code: int | str | None = 0,
+    customs_code: str | None = "C00",
+    mot_code: int | str | None = 0,
+    max_records: int = 500,
+    include_desc: bool = True,
+    offset: int = 0,
+) -> dict[str, str]:
+    """Validate and canonicalize UN Comtrade /C/A/HS query parameters."""
+    period_str = str(period).strip()
+    if not _SINGLE_YEAR_PATTERN.fullmatch(period_str):
+        raise ValueError("period must be a single 4-digit year (e.g. 2023)")
+
+    cmd_clean = str(cmd_code).strip()
+    if not cmd_clean:
+        raise ValueError("cmd_code must not be empty")
+
+    flow_clean = str(flow_code).strip().upper()
+    if flow_clean not in _VALID_FLOW_CODES:
+        raise ValueError(f"flow_code must be one of {sorted(_VALID_FLOW_CODES)}, got {flow_code!r}")
+
+    if reporter_code is not None and str(reporter_code).strip().lower() == "all":
+        raise ValueError("reporterCode='all' is unsupported by UN Comtrade API; omit instead.")
+    if partner_code is not None and str(partner_code).strip().lower() == "all":
+        raise ValueError("partnerCode='all' is unsupported by UN Comtrade API; omit instead.")
+
+    if max_records <= 0:
+        raise ValueError("max_records must be positive")
+    if offset < 0:
+        raise ValueError("offset must be non-negative")
+
+    return sanitize_params(
+        {
+            "reporterCode": reporter_code,
+            "partnerCode": partner_code,
+            "partner2Code": partner2_code,
+            "period": period_str,
+            "cmdCode": cmd_clean,
+            "flowCode": flow_clean,
+            "customsCode": customs_code,
+            "motCode": mot_code,
+            "maxRecords": max_records,
+            "includeDesc": include_desc,
+            "offset": offset,
+        }
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +130,7 @@ class ComtradeFetchResult:
     daily_calls_used: int = 0
     daily_call_limit: int = 450
     truncated: bool = False
+    api_total_count: int | None = None
 
 
 class DailyCallTracker:
@@ -190,7 +247,7 @@ def _parse_retry_after(header_value: str | None) -> float | None:
 
 
 class ComtradeClient:
-    """Minimal authenticated client for UN Comtrade API v1 feasibility queries."""
+    """Authenticated client for UN Comtrade API v1 with rate limiting, retries, and archival."""
 
     def __init__(
         self,
@@ -386,39 +443,50 @@ class ComtradeClient:
         include_desc: bool = True,
         max_pages: int = 20,
         archive: bool = True,
+        ingestion_run_id: str | None = None,
     ) -> ComtradeFetchResult:
         """Fetch and paginate a single-year UN Comtrade query, archiving raw pages."""
-        period_str = str(period).strip()
-        if not _SINGLE_YEAR_PATTERN.fullmatch(period_str):
-            raise ValueError("period must be a single 4-digit year (e.g. 2023)")
-        if max_records <= 0:
-            raise ValueError("max_records must be positive")
         if max_pages <= 0:
             raise ValueError("max_pages must be positive")
-
-        base_params: dict[str, Any] = {
-            "reporterCode": reporter_code,
-            "partnerCode": partner_code,
-            "partner2Code": partner2_code,
-            "period": period_str,
-            "cmdCode": cmd_code,
-            "flowCode": flow_code,
-            "customsCode": customs_code,
-            "motCode": mot_code,
-            "maxRecords": max_records,
-            "includeDesc": include_desc,
-        }
+        # Validate base params upfront before entering the pagination loop.
+        build_comtrade_query_params(
+            cmd_code=cmd_code,
+            period=period,
+            flow_code=flow_code,
+            reporter_code=reporter_code,
+            partner_code=partner_code,
+            partner2_code=partner2_code,
+            customs_code=customs_code,
+            mot_code=mot_code,
+            max_records=max_records,
+            include_desc=include_desc,
+            offset=0,
+        )
 
         all_records: list[dict[str, Any]] = []
         page_calls: list[CallRecord] = []
         archived_files: list[ArchivedResponse] = []
+        seen_offsets: set[int] = set()
         offset = 0
         page_index = 0
         truncated = False
+        last_total_records: int | None = None
         calls_before = self.session_http_calls
 
         while True:
-            page_params = sanitize_params({**base_params, "offset": offset})
+            page_params = build_comtrade_query_params(
+                cmd_code=cmd_code,
+                period=period,
+                flow_code=flow_code,
+                reporter_code=reporter_code,
+                partner_code=partner_code,
+                partner2_code=partner2_code,
+                customs_code=customs_code,
+                mot_code=mot_code,
+                max_records=max_records,
+                include_desc=include_desc,
+                offset=offset,
+            )
             request_hash = compute_request_hash(self.base_url, page_params)
             attempt_tracker = {"attempts": 0}
             page_start = self._clock()
@@ -462,6 +530,13 @@ class ComtradeClient:
                 else:
                     effective_offset = offset
 
+                if effective_offset in seen_offsets:
+                    raise ComtradeClientError(
+                        f"Duplicate pagination offset encountered: {effective_offset}.",
+                        status_code=response.status_code,
+                    )
+                seen_offsets.add(effective_offset)
+
                 raw_max_records = payload.get("maxRecords")
                 has_max_records_meta = raw_max_records is not None
                 if has_max_records_meta:
@@ -498,6 +573,7 @@ class ComtradeClient:
                             f"before totalRecords={total_records}.",
                             status_code=response.status_code,
                         )
+                last_total_records = total_records if total_records is not None else raw_count
             except ComtradeError as exc:
                 failed_elapsed = (self._clock() - page_start) * 1000.0
                 failed_record = CallRecord(
@@ -576,6 +652,17 @@ class ComtradeClient:
                     elapsed_ms=elapsed_ms,
                     page_index=page_index,
                     truncated=will_truncate,
+                    provider="comtrade",
+                    ingestion_run_id=ingestion_run_id,
+                    response_timestamp=response.headers.get("Date"),
+                    api_total_count=total_records if total_records is not None else raw_count,
+                    pagination={
+                        "offset": effective_offset,
+                        "max_records_requested": max_records,
+                        "max_pages": max_pages,
+                        "complete": is_complete,
+                    },
+                    classification_summary=summarize_comtrade_records(records),
                 )
                 archived_files.append(archived)
 
@@ -606,4 +693,5 @@ class ComtradeClient:
             daily_calls_used=self.call_tracker.count,
             daily_call_limit=self.call_tracker.daily_limit,
             truncated=truncated,
+            api_total_count=last_total_records,
         )

@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     comtrade_daily_call_limit: int = 450
     comtrade_timeout_seconds: float = 30.0
 
+    world_bank_base_url: str = "https://api.worldbank.org/v2"
+    world_bank_rate_limit_seconds: float = 0.5
+    world_bank_timeout_seconds: float = 30.0
+    world_bank_max_retries: int = 3
+
     def require_comtrade_api_key(self) -> str:
         """Return the Comtrade API key or raise if empty."""
         value = self.comtrade_api_key.get_secret_value().strip()

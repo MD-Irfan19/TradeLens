@@ -488,3 +488,60 @@ def test_pagination_probes_past_unadvertised_500_cap(
 def test_single_year_period_enforced(tmp_path: Path) -> None:
     with _make_client(tmp_path) as client, pytest.raises(ValueError, match="single 4-digit year"):
         client.fetch(cmd_code="151211", period="2015,2016", reporter_code=699)
+
+
+def test_rejects_all_reporter_or_partner_and_invalid_flow(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        with pytest.raises(ValueError, match="reporterCode='all'"):
+            client.fetch(cmd_code="151211", period=2023, reporter_code="all")
+        with pytest.raises(ValueError, match="partnerCode='all'"):
+            client.fetch(cmd_code="151211", period=2023, partner_code="ALL")
+        with pytest.raises(ValueError, match="flow_code"):
+            client.fetch(cmd_code="151211", period=2023, flow_code="INVALID")
+
+
+@respx.mock
+def test_exponential_backoff_and_enriched_sidecar_metadata(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    payload = {
+        "validation": {"totalRecords": 1},
+        "count": 1,
+        "maxRecords": 500,
+        "offset": 0,
+        "data": [
+            {
+                "period": 2023,
+                "reporterCode": 699,
+                "classificationCode": "H6",
+                "isReported": False,
+                "isAggregate": True,
+                "legacyEstimationFlag": 0,
+                "primaryValue": 123.45,
+            }
+        ],
+    }
+    respx.get(BASE_URL).mock(
+        side_effect=[
+            httpx.Response(500, text="err1"),
+            httpx.Response(503, text="err2"),
+            httpx.Response(200, json=payload),
+        ]
+    )
+
+    with _make_client(tmp_path, max_retries=3, sleep_fn=sleeps.append) as client:
+        result = client.fetch(
+            cmd_code="151211",
+            period=2023,
+            reporter_code=699,
+            ingestion_run_id="run-xyz-001",
+        )
+
+    assert len(sleeps) == 2
+    assert sleeps[1] >= sleeps[0] >= 1.0
+    assert result.api_total_count == 1
+    meta = json.loads(result.archived_files[0].meta_path.read_text(encoding="utf-8"))
+    assert meta["provider"] == "comtrade"
+    assert meta["ingestion_run_id"] == "run-xyz-001"
+    assert meta["api_total_count"] == 1
+    assert meta["classification_summary"]["classification_codes"] == {"H6": 1}
+    assert meta["pagination"]["complete"] is True

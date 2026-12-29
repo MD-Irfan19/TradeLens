@@ -41,3 +41,41 @@ class ComtradeTransientError(ComtradeError):
 
 class DailyCallLimitError(ComtradeError):
     """Raised when the configured daily Comtrade API call ceiling is reached."""
+
+
+class WorldBankError(TradeLensError):
+    """Base exception for World Bank API client failures."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class WorldBankClientError(WorldBankError):
+    """Non-retryable client or payload error from World Bank API."""
+
+
+class WorldBankRateLimitError(WorldBankError):
+    """Retryable rate-limit error (HTTP 429) from World Bank API."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = 429,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code)
+        self.retry_after = retry_after
+
+
+class WorldBankTransientError(WorldBankError):
+    """Retryable network, timeout, or server (5xx) error from World Bank API."""
+
+
+class IngestionConfigError(TradeLensError):
+    """Raised when ingestion configuration or referenced YAML files are invalid."""
+
+
+class CheckpointError(TradeLensError):
+    """Raised on corrupted checkpoint state or concurrent single-process lock conflicts."""
