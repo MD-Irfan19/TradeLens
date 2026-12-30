@@ -20,6 +20,13 @@ from tradelens.database.models import (
     SupplierMetric,
     TradeRecord,
 )
+from tradelens.database.queries import (
+    query_alternative_suppliers,
+    query_concentration_trends,
+    query_market_concentration,
+    query_supplier_dependency,
+    query_supplier_trends,
+)
 from tradelens.database.repositories import (
     DatabaseLoadSummary,
     TableLoadResult,
@@ -71,6 +78,11 @@ __all__ = [
     "create_db_engine",
     "get_table_row_counts",
     "load_database",
+    "query_alternative_suppliers",
+    "query_concentration_trends",
+    "query_market_concentration",
+    "query_supplier_dependency",
+    "query_supplier_trends",
     "reconstruct_simulation_inputs_from_db",
     "resolve_database_url",
     "run_alembic_upgrade",

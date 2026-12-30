@@ -17,6 +17,13 @@ import pyarrow.parquet as pq
 from pyspark.sql import Window
 from pyspark.sql import functions as F
 
+from tradelens.analytics import (
+    compute_concentration_metrics,
+    compute_exporter_discovery,
+    compute_historical_trends,
+    compute_supplier_shares,
+    filter_bilateral_imports,
+)
 from tradelens.common.exceptions import PipelineError
 from tradelens.common.schemas import (
     GOLD_BACKTESTING_SCHEMA,
@@ -60,33 +67,13 @@ def _filter_bilateral_foreign_imports(
     silver_df: pd.DataFrame,
     configured_importer_codes: set[int],
 ) -> pd.DataFrame:
-    """Select active, compatible foreign bilateral import rows per frozen Phase 1/3 rules.
-
-    Excludes world_aggregate (partner=0), region_or_group, unallocated 899/_X,
-    domestic self-partner rows, incompatible cross-regime rows, and non-positive or
-    missing values, while explicitly retaining statistical territory 490/S19 per
-    config/reporters.yaml (include_in_value_totals=true).
-    """
-    if silver_df.empty:
-        return silver_df.copy()
-
-    df = silver_df.copy()
-    if "flow" in df.columns:
-        df["flow"] = df["flow"].astype(str)
-    if "year" in df.columns:
-        df["year"] = df["year"].astype(int)
-    mask = (
-        (df["flow"] == "import")
-        & (df["reporter_code"].isin(configured_importer_codes))
-        & (df["partner_type"].isin(["country", "special"]))
-        & (df["partner_code"] != 899)
-        & (df["reporter_code"] != df["partner_code"])
-        & (df["value_status"] == "reported")
-        & (df["trade_value_usd"].notna())
-        & (df["trade_value_usd"] > 0.0)
-        & (df["commodity_code_harmonized"].notna())
+    """Delegate foreign bilateral import filtering to tradelens.analytics.dependency."""
+    return filter_bilateral_imports(
+        silver_df,
+        configured_importer_codes,
+        include_zero_reported=True,
+        include_missing=True,
     )
-    return df[mask].copy().reset_index(drop=True)
 
 
 def _compute_dependency_and_concentration_spark(
@@ -137,89 +124,114 @@ def _compute_dependency_and_concentration_spark(
             "net_weight_kg",
             "is_reexport_hub",
         ]
-        sdf = spark.createDataFrame(bilateral_df[subset_cols])
+        bilat_active = bilateral_df[
+            (bilateral_df["value_status"].astype(str) == "reported")
+            & bilateral_df["trade_value_usd"].notna()
+            & (bilateral_df["trade_value_usd"].astype(float) > 0.0)
+        ]
+        dep_pdf = pd.DataFrame(columns=list(GOLD_DEPENDENCY_SCHEMA.columns))
+        if not bilat_active.empty:
+            sdf = spark.createDataFrame(bilat_active[subset_cols])
 
-        # Aggregate identically across breakdowns if any sub-dimensions remained
-        agg_sdf = sdf.groupBy(
-            F.col("reporter_code").alias("importer_code"),
-            F.col("reporter_iso3").alias("importer_iso3"),
-            "commodity_code",
-            "hs_regime",
-            F.col("partner_code").alias("supplier_code"),
-            F.col("partner_iso3").alias("supplier_iso3"),
-            F.col("partner_type").alias("supplier_type"),
-            "year",
-        ).agg(
-            F.sum("trade_value_usd").alias("import_value_usd"),
-            F.sum("net_weight_kg").alias("net_weight_kg"),
-            F.max(F.col("is_reexport_hub").cast("int")).cast("boolean").alias("is_reexport_hub"),
-        )
+            # Aggregate identically across breakdowns if any sub-dimensions remained
+            agg_sdf = sdf.groupBy(
+                F.col("reporter_code").alias("importer_code"),
+                F.col("reporter_iso3").alias("importer_iso3"),
+                "commodity_code",
+                "hs_regime",
+                F.col("partner_code").alias("supplier_code"),
+                F.col("partner_iso3").alias("supplier_iso3"),
+                F.col("partner_type").alias("supplier_type"),
+                "year",
+            ).agg(
+                F.sum("trade_value_usd").alias("import_value_usd"),
+                F.sum("net_weight_kg").alias("net_weight_kg"),
+                F.max(F.col("is_reexport_hub").cast("int"))
+                .cast("boolean")
+                .alias("is_reexport_hub"),
+            )
 
-        group_win = Window.partitionBy("importer_code", "commodity_code", "hs_regime", "year")
-        rank_win = group_win.orderBy(F.col("import_value_usd").desc(), F.col("supplier_code").asc())
+            group_win = Window.partitionBy("importer_code", "commodity_code", "hs_regime", "year")
+            rank_win = group_win.orderBy(
+                F.col("import_value_usd").desc(), F.col("supplier_code").asc()
+            )
 
-        dep_sdf = (
-            agg_sdf.withColumn("total_import_value_usd", F.sum("import_value_usd").over(group_win))
-            .withColumn(
-                "share",
-                F.when(
-                    F.col("total_import_value_usd") > 0.0,
-                    F.col("import_value_usd") / F.col("total_import_value_usd"),
-                ).otherwise(F.lit(None).cast("double")),
+            dep_sdf = (
+                agg_sdf.withColumn(
+                    "total_import_value_usd", F.sum("import_value_usd").over(group_win)
+                )
+                .withColumn(
+                    "share",
+                    F.when(
+                        F.col("total_import_value_usd") > 0.0,
+                        F.col("import_value_usd") / F.col("total_import_value_usd"),
+                    ).otherwise(F.lit(None).cast("double")),
+                )
+                .withColumn("rank", F.row_number().over(rank_win))
+                .withColumn("observation_status", F.lit("active"))
+                .withColumn("processing_version", F.lit(processing_version))
+                .withColumn("config_hash", F.lit(config_hash))
+                .withColumn("pipeline_run_id", F.lit(pipeline_run_id))
             )
-            .withColumn("rank", F.row_number().over(rank_win))
-            .withColumn("processing_version", F.lit(processing_version))
-            .withColumn("config_hash", F.lit(config_hash))
-            .withColumn("pipeline_run_id", F.lit(pipeline_run_id))
-        )
+            dep_pdf = (
+                dep_sdf.select(list(GOLD_DEPENDENCY_SCHEMA.columns))
+                .orderBy("importer_code", "commodity_code", "hs_regime", "year", "rank")
+                .toPandas()
+            )
 
-        conc_sdf = (
-            dep_sdf.groupBy("importer_code", "importer_iso3", "commodity_code", "hs_regime", "year")
-            .agg(
-                F.first("total_import_value_usd").alias("total_import_value_usd"),
-                F.count("*").alias("supplier_count"),
-                F.sum(F.col("share") * F.col("share")).alias("_sum_sq_share"),
-                F.max(F.when(F.col("rank") == 1, F.col("share"))).alias("top1_share"),
-                F.sum(F.when(F.col("rank") <= 3, F.col("share")).otherwise(F.lit(0.0))).alias(
-                    "_top3_raw"
-                ),
+        # Preserve explicit zero_reported and unavailable bilateral rows via compute_supplier_shares
+        non_active_df = bilateral_df[
+            (bilateral_df["value_status"].astype(str) != "reported")
+            | bilateral_df["trade_value_usd"].isna()
+            | (bilateral_df["trade_value_usd"].astype(float) == 0.0)
+        ]
+        if not non_active_df.empty:
+            non_active_dep = compute_supplier_shares(
+                non_active_df,
+                processing_version=processing_version,
+                config_hash=config_hash,
+                pipeline_run_id=pipeline_run_id,
             )
-            .withColumn(
-                "hhi",
-                F.when(
-                    (F.col("supplier_count") > 0) & (F.col("total_import_value_usd") > 0.0),
-                    F.least(F.lit(10000.0), F.lit(10000.0) * F.col("_sum_sq_share")),
-                ).otherwise(F.lit(None).cast("double")),
+            if not dep_pdf.empty:
+                active_keys = set(
+                    zip(
+                        dep_pdf["importer_code"],
+                        dep_pdf["commodity_code"],
+                        dep_pdf["hs_regime"],
+                        dep_pdf["supplier_code"],
+                        dep_pdf["year"],
+                        strict=True,
+                    )
+                )
+                keep_na = [
+                    (
+                        int(r.importer_code),
+                        str(r.commodity_code),
+                        str(r.hs_regime),
+                        int(r.supplier_code),
+                        int(r.year),
+                    )
+                    not in active_keys
+                    for r in non_active_dep.itertuples(index=False)
+                ]
+                non_active_dep = non_active_dep[keep_na]
+            dep_pdf = (
+                non_active_dep
+                if dep_pdf.empty
+                else pd.concat([dep_pdf, non_active_dep], ignore_index=True)
             )
-            .withColumn(
-                "top1_share",
-                F.when(
-                    (F.col("supplier_count") > 0) & (F.col("total_import_value_usd") > 0.0),
-                    F.least(F.lit(1.0), F.col("top1_share")),
-                ).otherwise(F.lit(None).cast("double")),
-            )
-            .withColumn(
-                "top3_share",
-                F.when(
-                    (F.col("supplier_count") > 0) & (F.col("total_import_value_usd") > 0.0),
-                    F.least(F.lit(1.0), F.col("_top3_raw")),
-                ).otherwise(F.lit(None).cast("double")),
-            )
-            .drop("_sum_sq_share", "_top3_raw")
-            .withColumn("processing_version", F.lit(processing_version))
-            .withColumn("config_hash", F.lit(config_hash))
-            .withColumn("pipeline_run_id", F.lit(pipeline_run_id))
-        )
+            dep_pdf = dep_pdf.sort_values(
+                ["importer_code", "commodity_code", "hs_regime", "year", "rank", "supplier_code"],
+                ascending=[True, True, True, True, True, True],
+                na_position="last",
+            ).reset_index(drop=True)
+        dep_pdf["rank"] = pd.Series(dep_pdf["rank"], dtype="Int64")
 
-        dep_pdf = (
-            dep_sdf.select(list(GOLD_DEPENDENCY_SCHEMA.columns))
-            .orderBy("importer_code", "commodity_code", "hs_regime", "year", "rank")
-            .toPandas()
-        )
-        conc_pdf = (
-            conc_sdf.select(list(GOLD_CONCENTRATION_SCHEMA.columns))
-            .orderBy("importer_code", "commodity_code", "hs_regime", "year")
-            .toPandas()
+        conc_pdf = compute_concentration_metrics(
+            dep_pdf,
+            processing_version=processing_version,
+            config_hash=config_hash,
+            pipeline_run_id=pipeline_run_id,
         )
         info = SparkExecutionInfo(
             used_spark=True,
@@ -239,92 +251,23 @@ def _compute_dependency_and_concentration_pandas(
     config_hash: str,
     pipeline_run_id: str,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Compute identical Gold dependency and concentration via Pandas (fixture mode)."""
-    if bilateral_df.empty:
-        return (
-            pd.DataFrame(columns=list(GOLD_DEPENDENCY_SCHEMA.columns)),
-            pd.DataFrame(columns=list(GOLD_CONCENTRATION_SCHEMA.columns)),
-        )
-
-    grouped = (
-        bilateral_df.groupby(
-            [
-                "reporter_code",
-                "reporter_iso3",
-                "commodity_code",
-                "hs_regime",
-                "partner_code",
-                "partner_iso3",
-                "partner_type",
-                "year",
-            ],
-            as_index=False,
-        )
-        .agg(
-            import_value_usd=("trade_value_usd", "sum"),
-            net_weight_kg=("net_weight_kg", lambda s: s.sum(min_count=1)),
-            is_reexport_hub=("is_reexport_hub", "max"),
-        )
-        .rename(
-            columns={
-                "reporter_code": "importer_code",
-                "reporter_iso3": "importer_iso3",
-                "partner_code": "supplier_code",
-                "partner_iso3": "supplier_iso3",
-                "partner_type": "supplier_type",
-            }
-        )
+    """Compute identical Gold dependency and concentration via tradelens.analytics."""
+    dep_df = compute_supplier_shares(
+        bilateral_df,
+        processing_version=processing_version,
+        config_hash=config_hash,
+        pipeline_run_id=pipeline_run_id,
     )
-
-    key_cols = ["importer_code", "commodity_code", "hs_regime", "year"]
-    grouped["_total"] = grouped.groupby(key_cols)["import_value_usd"].transform("sum")
-    grouped["share"] = np.where(
-        grouped["_total"] > 0.0, grouped["import_value_usd"] / grouped["_total"], np.nan
+    conc_df = compute_concentration_metrics(
+        dep_df,
+        processing_version=processing_version,
+        config_hash=config_hash,
+        pipeline_run_id=pipeline_run_id,
     )
-    grouped = grouped.sort_values(
-        [*key_cols, "import_value_usd", "supplier_code"],
-        ascending=[True, True, True, True, False, True],
-    ).reset_index(drop=True)
-    grouped["rank"] = grouped.groupby(key_cols).cumcount() + 1
-    grouped["processing_version"] = processing_version
-    grouped["config_hash"] = config_hash
-    grouped["pipeline_run_id"] = pipeline_run_id
-
-    conc_rows: list[dict[str, Any]] = []
-    for key, grp in grouped.groupby(key_cols, sort=True):
-        imp_c, cmd, reg, yr = key
-        total_val = float(grp["_total"].iloc[0])
-        sup_cnt = len(grp)
-        if sup_cnt > 0 and total_val > 0.0:
-            shares = grp["share"].astype(float)
-            hhi = min(10000.0, float(10000.0 * (shares**2).sum()))
-            top1 = min(1.0, float(shares.iloc[0]))
-            top3 = min(1.0, float(shares.iloc[:3].sum()))
-        else:
-            hhi = None
-            top1 = None
-            top3 = None
-        conc_rows.append(
-            {
-                "importer_code": int(imp_c),
-                "importer_iso3": str(grp["importer_iso3"].iloc[0]),
-                "commodity_code": str(cmd),
-                "hs_regime": str(reg),
-                "year": int(yr),
-                "total_import_value_usd": total_val,
-                "hhi": hhi,
-                "top1_share": top1,
-                "top3_share": top3,
-                "supplier_count": sup_cnt,
-                "processing_version": processing_version,
-                "config_hash": config_hash,
-                "pipeline_run_id": pipeline_run_id,
-            }
-        )
-
-    dep_df = grouped[list(GOLD_DEPENDENCY_SCHEMA.columns)].reset_index(drop=True)
-    conc_df = pd.DataFrame(conc_rows)[list(GOLD_CONCENTRATION_SCHEMA.columns)]
-    return dep_df, conc_df
+    return (
+        dep_df[list(GOLD_DEPENDENCY_SCHEMA.columns)],
+        conc_df[list(GOLD_CONCENTRATION_SCHEMA.columns)],
+    )
 
 
 def _append_empty_concentration_slices(
@@ -381,6 +324,8 @@ def _append_empty_concentration_slices(
                 "top1_share": None,
                 "top3_share": None,
                 "supplier_count": 0,
+                "missing_supplier_count": 0,
+                "reported_zero_count": 0,
                 "processing_version": processing_version,
                 "config_hash": config_hash,
                 "pipeline_run_id": pipeline_run_id,
@@ -397,174 +342,37 @@ def _append_empty_concentration_slices(
 def _compute_trends(
     dep_df: pd.DataFrame,
     *,
+    conc_df: pd.DataFrame | None = None,
     processing_version: str,
     config_hash: str,
     pipeline_run_id: str,
 ) -> pd.DataFrame:
-    """Compute YoY growth, share change, entry/exit flags, and trailing 3y volatility."""
-    cols = list(GOLD_TRENDS_SCHEMA.columns)
-    if dep_df.empty:
-        return pd.DataFrame(columns=cols)
-
-    out_rows: list[dict[str, Any]] = []
-    series_cols = ["importer_code", "commodity_code", "hs_regime"]
-
-    for (imp_code, cmd, regime), s_grp in dep_df.groupby(series_cols, sort=True):
-        imp_iso3 = str(s_grp["importer_iso3"].iloc[0])
-        years = sorted(int(y) for y in s_grp["year"].unique())
-        min_year = years[0]
-
-        sup_names: dict[int, str] = {}
-        active_by_year: dict[int, dict[int, tuple[float, float | None]]] = {y: {} for y in years}
-        for row in s_grp.itertuples(index=False):
-            sc = int(row.supplier_code)
-            yr = int(row.year)
-            sup_names[sc] = str(row.supplier_iso3)
-            val = float(row.import_value_usd)
-            sh = None if pd.isna(row.share) else float(row.share)
-            active_by_year[yr][sc] = (val, sh)
-
-        for sc in sorted(sup_names):
-            sup_iso3 = sup_names[sc]
-            growth_history: dict[int, float | None] = {}
-            for yr in years:
-                curr = active_by_year[yr].get(sc)
-                prev = active_by_year[yr - 1].get(sc) if (yr - 1) in active_by_year else None
-
-                if curr is not None:
-                    val, share = curr
-                    if yr == min_year:
-                        flag = "initial"
-                        yoy = None
-                        sh_chg = None
-                    elif prev is not None:
-                        flag = "continuing"
-                        prev_val, prev_share = prev
-                        yoy = (val - prev_val) / prev_val if prev_val > 0.0 else None
-                        sh_chg = (
-                            (share - prev_share)
-                            if (share is not None and prev_share is not None)
-                            else None
-                        )
-                    else:
-                        flag = "entry"
-                        yoy = None
-                        sh_chg = None
-                    growth_history[yr] = yoy
-
-                    window_vals = [
-                        g
-                        for wy in (yr - 2, yr - 1, yr)
-                        if (g := growth_history.get(wy)) is not None
-                    ]
-                    vol = float(np.std(window_vals, ddof=1)) if len(window_vals) >= 2 else None
-                    out_rows.append(
-                        {
-                            "importer_code": int(imp_code),
-                            "importer_iso3": imp_iso3,
-                            "commodity_code": str(cmd),
-                            "hs_regime": str(regime),
-                            "supplier_code": sc,
-                            "supplier_iso3": sup_iso3,
-                            "year": yr,
-                            "import_value_usd": val,
-                            "share": share,
-                            "yoy_growth": yoy,
-                            "share_change": sh_chg,
-                            "entry_exit_flag": flag,
-                            "volatility": vol,
-                            "processing_version": processing_version,
-                            "config_hash": config_hash,
-                            "pipeline_run_id": pipeline_run_id,
-                        }
-                    )
-                elif prev is not None:
-                    growth_history[yr] = None
-                    out_rows.append(
-                        {
-                            "importer_code": int(imp_code),
-                            "importer_iso3": imp_iso3,
-                            "commodity_code": str(cmd),
-                            "hs_regime": str(regime),
-                            "supplier_code": sc,
-                            "supplier_iso3": sup_iso3,
-                            "year": yr,
-                            "import_value_usd": None,
-                            "share": None,
-                            "yoy_growth": None,
-                            "share_change": None,
-                            "entry_exit_flag": "exit",
-                            "volatility": None,
-                            "processing_version": processing_version,
-                            "config_hash": config_hash,
-                            "pipeline_run_id": pipeline_run_id,
-                        }
-                    )
-
-    return (
-        pd.DataFrame(out_rows)[cols]
-        .sort_values(["importer_code", "commodity_code", "hs_regime", "supplier_code", "year"])
-        .reset_index(drop=True)
+    """Delegate YoY growth, share/rank changes, entry/exit, and volatility to analytics."""
+    observed_years: dict[tuple[int, str, str], set[int]] = {}
+    if conc_df is not None and not conc_df.empty:
+        for row in conc_df.itertuples(index=False):
+            key = (int(row.importer_code), str(row.commodity_code), str(row.hs_regime))
+            observed_years.setdefault(key, set()).add(int(row.year))
+    out = compute_historical_trends(
+        dep_df,
+        observed_years_by_slice=observed_years or None,
+        processing_version=processing_version,
+        config_hash=config_hash,
+        pipeline_run_id=pipeline_run_id,
     )
+    return out[list(GOLD_TRENDS_SCHEMA.columns)]
 
 
 def _compute_exporters(
     silver_df: pd.DataFrame,
     *,
+    dep_df: pd.DataFrame,
     ctx: LoadedIngestionContext,
     processing_version: str,
     config_hash: str,
     pipeline_run_id: str,
 ) -> pd.DataFrame:
-    """Compute Gold exporters W_j^(-i) strictly preserving missing/incompatible states."""
-    cols = list(GOLD_EXPORTERS_SCHEMA.columns)
-    if silver_df.empty:
-        return pd.DataFrame(columns=cols)
-
-    df = silver_df.copy()
-    df["flow"] = df["flow"].astype(str)
-    exp_rows = df[
-        (df["flow"] == "export")
-        & (df["reporter_code"] != 899)
-        & (df["reporter_code"] != df["partner_code"])
-        & (df["value_status"] == "reported")
-        & (df["trade_value_usd"].notna())
-    ]
-
-    # World exports lookup: (cmd, regime, exporter_code, year) -> (val, iso3, is_hub)
-    world_map: dict[tuple[str, str, int, int], tuple[float, str, bool]] = {}
-    # All observed world regimes for (cmd, exporter_code, year) to detect regime mismatches
-    world_regimes: dict[tuple[str, int, int], set[str]] = {}
-    # Bilateral exports lookup: (importer_code, cmd, regime, exporter_code, year) -> val
-    bilat_map: dict[tuple[int, str, str, int, int], float] = {}
-    bilat_regimes: dict[tuple[int, str, int, int], set[str]] = {}
-    iso3_lookup: dict[int, str] = {}
-    hub_lookup: dict[int, bool] = {}
-
-    for row in exp_rows.itertuples(index=False):
-        rc = int(row.reporter_code)
-        pc = int(row.partner_code)
-        cmd = str(row.commodity_code)
-        yr = int(row.year)
-        reg = str(row.hs_regime)
-        iso3_lookup[rc] = str(row.reporter_iso3)
-        hub_lookup[rc] = bool(row.is_reexport_hub)
-        val = float(row.trade_value_usd)
-        compat = row.commodity_code_harmonized is not None
-        if pc == 0:
-            world_regimes.setdefault((cmd, rc, yr), set()).add(reg)
-            if compat:
-                world_map[(cmd, reg, rc, yr)] = (
-                    val,
-                    str(row.reporter_iso3),
-                    bool(row.is_reexport_hub),
-                )
-        elif pc > 0:
-            bilat_regimes.setdefault((pc, cmd, rc, yr), set()).add(reg)
-            if compat:
-                bilat_map[(pc, cmd, reg, rc, yr)] = val
-
-    # Selected top-90 exporters per commodity from config/reporters.yaml
+    """Delegate exporter discovery, ranking, and Section 9.2 labels to analytics."""
     selected_by_cmd: dict[str, dict[int, tuple[str, bool]]] = {}
     for cmd, cinfo in ctx.reporters_raw.get("commodities", {}).items():
         pool: dict[int, tuple[str, bool]] = {}
@@ -573,11 +381,8 @@ def _compute_exporters(
             iso = str(item["reporter_iso3"]).upper()
             hub = bool(item.get("is_reexport_hub", False))
             pool[ec] = (iso, hub)
-            iso3_lookup.setdefault(ec, iso)
-            hub_lookup.setdefault(ec, hub)
         selected_by_cmd[str(cmd)] = pool
 
-    # Primary active regime lookup per (commodity, year) from hs_mappings.yaml
     hs_cmds = ctx.hs_mappings_raw.get("commodities", {})
     primary_regime_by_cy: dict[tuple[str, int], str] = {}
     for cmd in ctx.commodity_codes:
@@ -590,92 +395,22 @@ def _compute_exporters(
                     continue
             primary_regime_by_cy[(cmd, yr)] = str(crule.get("target_regime", "UNKNOWN"))
 
-    # Collect (cmd, regime, year) slices across primary regimes + any observed world export regimes
-    slices_exporters: dict[tuple[str, str, int], set[int]] = {}
-    for cmd in ctx.commodity_codes:
-        for yr in ctx.config.scope.years:
-            preg = primary_regime_by_cy[(cmd, yr)]
-            slices_exporters.setdefault((cmd, preg, yr), set()).update(
-                selected_by_cmd.get(cmd, {}).keys()
-            )
-    for cmd, reg, rc, yr in world_map:
-        if cmd in ctx.commodity_codes and yr in ctx.config.scope.years:
-            slices_exporters.setdefault((cmd, reg, yr), set()).add(rc)
-    for _pc, cmd, reg, rc, yr in bilat_map:
-        if cmd in ctx.commodity_codes and yr in ctx.config.scope.years:
-            slices_exporters.setdefault((cmd, reg, yr), set()).add(rc)
-
-    configured_importers = [
+    importers = [
         (int(imp["reporter_code"]), str(imp["reporter_iso3"]).upper()) for imp in ctx.importers
     ]
-
-    out_rows: list[dict[str, Any]] = []
-    for (cmd, reg, yr), exporter_set in sorted(slices_exporters.items()):
-        top90_pool = selected_by_cmd.get(cmd, {})
-        for imp_code, imp_iso3 in configured_importers:
-            for exp_code in sorted(exporter_set):
-                if exp_code == imp_code:
-                    continue
-                exp_iso3 = iso3_lookup.get(exp_code, str(exp_code))
-                is_hub = hub_lookup.get(exp_code, False) or (exp_code in (344, 528, 702))
-                in_top90 = exp_code in top90_pool
-
-                w_entry = world_map.get((cmd, reg, exp_code, yr))
-                w_val = w_entry[0] if w_entry is not None else None
-                b_val = bilat_map.get((imp_code, cmd, reg, exp_code, yr))
-
-                other_w = world_regimes.get((cmd, exp_code, yr), set()) - {reg}
-                other_b = bilat_regimes.get((imp_code, cmd, exp_code, yr), set()) - {reg}
-
-                if (w_val is None and other_w) or (b_val is None and other_b):
-                    status = "regime_mismatch"
-                    div_base = None
-                elif w_val is None and b_val is None:
-                    status = "missing_both"
-                    div_base = None
-                elif w_val is None:
-                    status = "missing_world_exports"
-                    div_base = None
-                elif b_val is None:
-                    status = "missing_bilateral_exports"
-                    div_base = None
-                else:
-                    diff = w_val - b_val
-                    if diff < 0.0:
-                        status = "negative_divertible_base"
-                        div_base = None
-                    else:
-                        status = "available"
-                        div_base = diff
-
-                out_rows.append(
-                    {
-                        "importer_code": imp_code,
-                        "importer_iso3": imp_iso3,
-                        "commodity_code": cmd,
-                        "hs_regime": reg,
-                        "exporter_code": exp_code,
-                        "exporter_iso3": exp_iso3,
-                        "year": yr,
-                        "world_exports_usd": w_val,
-                        "exports_to_importer_usd": b_val,
-                        "divertible_base_usd": div_base,
-                        "availability_status": status,
-                        "is_reexport_hub": is_hub,
-                        "in_top90_pool": in_top90,
-                        "processing_version": processing_version,
-                        "config_hash": config_hash,
-                        "pipeline_run_id": pipeline_run_id,
-                    }
-                )
-
-    if not out_rows:
-        return pd.DataFrame(columns=cols)
-    return (
-        pd.DataFrame(out_rows)[cols]
-        .sort_values(["importer_code", "commodity_code", "hs_regime", "year", "exporter_code"])
-        .reset_index(drop=True)
+    out = compute_exporter_discovery(
+        silver_df,
+        dep_df,
+        importers=importers,
+        commodity_codes=list(ctx.commodity_codes),
+        years=list(ctx.config.scope.years),
+        selected_top90_by_cmd=selected_by_cmd,
+        primary_regime_by_cy=primary_regime_by_cy,
+        processing_version=processing_version,
+        config_hash=config_hash,
+        pipeline_run_id=pipeline_run_id,
     )
+    return out[list(GOLD_EXPORTERS_SCHEMA.columns)]
 
 
 def _compute_simulation_inputs(
@@ -696,6 +431,8 @@ def _compute_simulation_inputs(
     existing_sets: dict[tuple[int, str, str, int], set[int]] = {}
     if not dep_df.empty:
         for row in dep_df.itertuples(index=False):
+            if hasattr(row, "observation_status") and row.observation_status != "active":
+                continue
             key = (
                 int(row.importer_code),
                 str(row.commodity_code),
@@ -733,6 +470,7 @@ def _compute_simulation_inputs(
                 {
                     "exporter_code": ec,
                     "exporter_iso3": str(row.exporter_iso3),
+                    "exporter_type": str(row.exporter_type),
                     "world_exports_usd": None
                     if pd.isna(row.world_exports_usd)
                     else float(row.world_exports_usd),
@@ -742,10 +480,19 @@ def _compute_simulation_inputs(
                     "divertible_base_usd": None
                     if pd.isna(row.divertible_base_usd)
                     else float(row.divertible_base_usd),
+                    "exporter_rank": None if pd.isna(row.exporter_rank) else int(row.exporter_rank),
+                    "world_export_share": None
+                    if pd.isna(row.world_export_share)
+                    else float(row.world_export_share),
+                    "cumulative_world_share": None
+                    if pd.isna(row.cumulative_world_share)
+                    else float(row.cumulative_world_share),
                     "availability_status": str(row.availability_status),
                     "is_reexport_hub": bool(row.is_reexport_hub),
                     "in_top90_pool": bool(row.in_top90_pool),
+                    "in_dynamic_top90": bool(row.in_dynamic_top90),
                     "is_existing_supplier": ec in existing,
+                    "supplier_label": str(row.supplier_label),
                 }
             )
 
@@ -792,7 +539,13 @@ def _compute_backtesting_datasets(
     event_name = "ukraine_sunflower_oil_2022"
     target_cmds = {"151211", "151219"}
     sub = dep_df[
-        (dep_df["importer_code"] == 699) & (dep_df["commodity_code"].isin(target_cmds))
+        (dep_df["importer_code"] == 699)
+        & (dep_df["commodity_code"].isin(target_cmds))
+        & (
+            dep_df["observation_status"].eq("active")
+            if "observation_status" in dep_df.columns
+            else dep_df["share"].notna()
+        )
     ].copy()
     if sub.empty:
         return pd.DataFrame(columns=cols)
@@ -962,12 +715,14 @@ def run_gold_processing(
     )
     trends_df = _compute_trends(
         dep_df,
+        conc_df=conc_df,
         processing_version=GOLD_PROCESSING_VERSION,
         config_hash=config_hash,
         pipeline_run_id=run_id,
     )
     exporters_df = _compute_exporters(
         silver_df,
+        dep_df=dep_df,
         ctx=resolved_ctx,
         processing_version=GOLD_PROCESSING_VERSION,
         config_hash=config_hash,

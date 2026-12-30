@@ -9,6 +9,7 @@ Global trade dependency analytics, capacity-constrained disruption simulation, a
 - [PHASE_1_FEASIBILITY_REPORT.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/reports/PHASE_1_FEASIBILITY_REPORT.md)
 - [PHASE_2_INGESTION_REPORT.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/reports/PHASE_2_INGESTION_REPORT.md)
 - [PHASE_3_VERIFICATION_REPORT.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/reports/PHASE_3_VERIFICATION_REPORT.md)
+- [PHASE_4_VERIFICATION_REPORT.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/reports/PHASE_4_VERIFICATION_REPORT.md)
 - [data_dictionary.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/data_dictionary.md)
 - [database_schema.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/database_schema.md)
 
@@ -86,6 +87,7 @@ $env:PATH = "$env:JAVA_HOME\bin;$env:HADOOP_HOME\bin;$env:PATH"
 ## Verification & Quality Checks
 
 ```powershell
+.\.venv\Scripts\mypy.exe src/tradelens/analytics
 .\.venv\Scripts\ruff.exe check .
 .\.venv\Scripts\ruff.exe format --check src tests scripts
 .\.venv\Scripts\python.exe -m pytest -v

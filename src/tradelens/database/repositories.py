@@ -723,21 +723,100 @@ def build_supplier_metrics_frame(
     trends_df: pd.DataFrame,
     pipeline_run_id: str,
 ) -> pd.DataFrame:
-    """Combine Gold dependency, concentration (including empty slices), and trends."""
+    """Combine Gold dependency (active + zero_reported/unavailable), concentration, and trends."""
     key_cols = ["importer_code", "commodity_code", "hs_regime", "supplier_code", "year"]
     if not trends_df.empty or not dep_df.empty:
         base = trends_df.copy() if not trends_df.empty else dep_df.copy()
-        if not dep_df.empty:
-            dep_extra = dep_df[
-                [*key_cols, "supplier_type", "net_weight_kg", "rank", "is_reexport_hub"]
-            ]
+        if "rank_change" not in base.columns:
+            base["rank_change"] = None
+        if "entry_exit_flag" not in base.columns:
+            base["entry_exit_flag"] = (
+                base["observation_status"] if "observation_status" in base.columns else "initial"
+            )
+        if "yoy_growth" not in base.columns:
+            base["yoy_growth"] = None
+        if "share_change" not in base.columns:
+            base["share_change"] = None
+        if "volatility" not in base.columns:
+            base["volatility"] = None
+
+        if not dep_df.empty and not trends_df.empty:
+            dep_cols = [*key_cols, "supplier_type", "net_weight_kg", "is_reexport_hub"]
+            if "rank" not in base.columns:
+                dep_cols.append("rank")
+            if "observation_status" in dep_df.columns:
+                dep_cols.append("observation_status")
+            dep_extra = dep_df[dep_cols]
             merged = base.merge(dep_extra, on=key_cols, how="left")
         else:
             merged = base
-            merged["supplier_type"] = "country"
-            merged["net_weight_kg"] = None
-            merged["rank"] = None
-            merged["is_reexport_hub"] = False
+            if "supplier_type" not in merged.columns:
+                merged["supplier_type"] = "country"
+            if "net_weight_kg" not in merged.columns:
+                merged["net_weight_kg"] = None
+            if "rank" not in merged.columns:
+                merged["rank"] = None
+            if "is_reexport_hub" not in merged.columns:
+                merged["is_reexport_hub"] = False
+
+        if "observation_status" not in merged.columns:
+            merged["observation_status"] = None
+        merged["observation_status"] = merged["observation_status"].fillna(
+            merged["entry_exit_flag"].map(lambda f: "exit" if str(f) == "exit" else "active")
+        )
+
+        # Append any non-active Gold dependency rows (zero_reported / unavailable) not in trends_df
+        if not trends_df.empty and not dep_df.empty and "observation_status" in dep_df.columns:
+            non_active_dep = dep_df[
+                dep_df["observation_status"].isin(["zero_reported", "unavailable"])
+            ].copy()
+            if not non_active_dep.empty:
+                existing_keys = set(
+                    zip(
+                        merged["importer_code"].astype(int),
+                        merged["commodity_code"].astype(str),
+                        merged["hs_regime"].astype(str),
+                        merged["supplier_code"].astype(int),
+                        merged["year"].astype(int),
+                        strict=True,
+                    )
+                )
+                extra_rows: list[dict[str, Any]] = []
+                for dr in non_active_dep.itertuples(index=False):
+                    dk = (
+                        int(dr.importer_code),
+                        str(dr.commodity_code),
+                        str(dr.hs_regime),
+                        int(dr.supplier_code),
+                        int(dr.year),
+                    )
+                    if dk in existing_keys:
+                        continue
+                    extra_rows.append(
+                        {
+                            "importer_code": dk[0],
+                            "commodity_code": dk[1],
+                            "hs_regime": dk[2],
+                            "supplier_code": dk[3],
+                            "supplier_type": str(dr.supplier_type),
+                            "year": dk[4],
+                            "import_value_usd": _clean_val(dr.import_value_usd),
+                            "net_weight_kg": _clean_val(dr.net_weight_kg),
+                            "share": None,
+                            "rank": None,
+                            "yoy_growth": None,
+                            "share_change": None,
+                            "rank_change": None,
+                            "entry_exit_flag": str(dr.observation_status),
+                            "observation_status": str(dr.observation_status),
+                            "volatility": None,
+                            "is_reexport_hub": bool(dr.is_reexport_hub),
+                            "processing_version": str(dr.processing_version),
+                            "config_hash": str(dr.config_hash),
+                        }
+                    )
+                if extra_rows:
+                    merged = pd.concat([merged, pd.DataFrame(extra_rows)], ignore_index=True)
 
         merged["supplier_type"] = merged["supplier_type"].fillna(
             merged["supplier_code"].map(lambda c: "special" if int(c) == 490 else "country")
@@ -763,17 +842,31 @@ def build_supplier_metrics_frame(
                 "top3_share",
                 "supplier_count",
             ]
+            if "missing_supplier_count" in conc_df.columns:
+                conc_cols.append("missing_supplier_count")
+            if "reported_zero_count" in conc_df.columns:
+                conc_cols.append("reported_zero_count")
             merged = merged.merge(
                 conc_df[conc_cols],
                 on=["importer_code", "commodity_code", "hs_regime", "year"],
                 how="left",
             )
+            if "missing_supplier_count" not in merged.columns:
+                merged["missing_supplier_count"] = 0
+            if "reported_zero_count" not in merged.columns:
+                merged["reported_zero_count"] = 0
+            merged["missing_supplier_count"] = (
+                merged["missing_supplier_count"].fillna(0).astype(int)
+            )
+            merged["reported_zero_count"] = merged["reported_zero_count"].fillna(0).astype(int)
         else:
             merged["total_import_value_usd"] = None
             merged["hhi"] = None
             merged["top1_share"] = None
             merged["top3_share"] = None
             merged["supplier_count"] = 0
+            merged["missing_supplier_count"] = 0
+            merged["reported_zero_count"] = 0
     else:
         merged = pd.DataFrame()
 
@@ -819,9 +912,13 @@ def build_supplier_metrics_frame(
                     "top1_share": _clean_val(row.top1_share),
                     "top3_share": _clean_val(row.top3_share),
                     "supplier_count": int(row.supplier_count),
+                    "missing_supplier_count": int(getattr(row, "missing_supplier_count", 0)),
+                    "reported_zero_count": int(getattr(row, "reported_zero_count", 0)),
                     "yoy_growth": None,
                     "share_change": None,
+                    "rank_change": None,
                     "entry_exit_flag": "empty_slice",
+                    "observation_status": "empty_slice",
                     "volatility": None,
                     "is_reexport_hub": False,
                     "processing_version": str(row.processing_version),
@@ -905,9 +1002,13 @@ def bulk_upsert_supplier_metrics(engine: Engine, df: pd.DataFrame) -> TableLoadR
         ("top1_share", "NUMERIC(12,8)"),
         ("top3_share", "NUMERIC(12,8)"),
         ("supplier_count", "INTEGER"),
+        ("missing_supplier_count", "INTEGER"),
+        ("reported_zero_count", "INTEGER"),
         ("yoy_growth", "NUMERIC(18,8)"),
         ("share_change", "NUMERIC(12,8)"),
+        ("rank_change", "INTEGER"),
         ("entry_exit_flag", "VARCHAR(16)"),
+        ("observation_status", "VARCHAR(24)"),
         ("volatility", "NUMERIC(18,8)"),
         ("is_reexport_hub", "BOOLEAN"),
         ("processing_version", "VARCHAR(32)"),
@@ -924,9 +1025,13 @@ def bulk_upsert_supplier_metrics(engine: Engine, df: pd.DataFrame) -> TableLoadR
         "top1_share",
         "top3_share",
         "supplier_count",
+        "missing_supplier_count",
+        "reported_zero_count",
         "yoy_growth",
         "share_change",
+        "rank_change",
         "entry_exit_flag",
+        "observation_status",
         "volatility",
         "config_hash",
     ]
@@ -952,9 +1057,21 @@ def bulk_upsert_supplier_metrics(engine: Engine, df: pd.DataFrame) -> TableLoadR
             _rnd(r.top1_share, 8),
             _rnd(r.top3_share, 8),
             int(r.supplier_count) if _clean_val(r.supplier_count) is not None else 0,
+            int(getattr(r, "missing_supplier_count", 0) or 0),
+            int(getattr(r, "reported_zero_count", 0) or 0),
             _rnd(r.yoy_growth, 8),
             _rnd(r.share_change, 8),
+            _clean_val(getattr(r, "rank_change", None), as_int=True),
             str(r.entry_exit_flag),
+            str(
+                getattr(
+                    r,
+                    "observation_status",
+                    "empty_slice"
+                    if sc is None
+                    else ("exit" if str(r.entry_exit_flag) == "exit" else "active"),
+                )
+            ),
             _rnd(r.volatility, 8),
             bool(r.is_reexport_hub),
             str(r.processing_version),
@@ -1007,13 +1124,22 @@ def bulk_upsert_global_exporter_metrics(
             str(r.commodity_code),
             str(r.hs_regime),
             int(r.exporter_code),
+            str(
+                getattr(r, "exporter_type", "special" if int(r.exporter_code) == 490 else "country")
+            ),
             int(r.year),
             _rnd(r.world_exports_usd),
             _rnd(r.exports_to_importer_usd),
             _rnd(r.divertible_base_usd),
+            _clean_val(getattr(r, "exporter_rank", None), as_int=True),
+            _rnd(getattr(r, "world_export_share", None), 8),
+            _rnd(getattr(r, "cumulative_world_share", None), 8),
             str(r.availability_status),
             bool(r.is_reexport_hub),
+            bool(getattr(r, "is_existing_supplier", False)),
             bool(r.in_top90_pool),
+            bool(getattr(r, "in_dynamic_top90", False)),
+            str(getattr(r, "supplier_label", "potential_supplier")),
             str(r.processing_version),
             str(r.config_hash),
             pipeline_run_id,
@@ -1029,25 +1155,39 @@ def bulk_upsert_global_exporter_metrics(
             ("commodity_code", "VARCHAR(16)"),
             ("hs_regime", "VARCHAR(64)"),
             ("exporter_code", "INTEGER"),
+            ("exporter_type", "VARCHAR(32)"),
             ("year", "INTEGER"),
             ("world_exports_usd", "NUMERIC(20,4)"),
             ("exports_to_importer_usd", "NUMERIC(20,4)"),
             ("divertible_base_usd", "NUMERIC(20,4)"),
+            ("exporter_rank", "INTEGER"),
+            ("world_export_share", "NUMERIC(12,8)"),
+            ("cumulative_world_share", "NUMERIC(12,8)"),
             ("availability_status", "VARCHAR(64)"),
             ("is_reexport_hub", "BOOLEAN"),
+            ("is_existing_supplier", "BOOLEAN"),
             ("in_top90_pool", "BOOLEAN"),
+            ("in_dynamic_top90", "BOOLEAN"),
+            ("supplier_label", "VARCHAR(32)"),
             ("processing_version", "VARCHAR(32)"),
             ("config_hash", "VARCHAR(64)"),
             ("pipeline_run_id", "VARCHAR(128)"),
         ],
         conflict_cols=["importer_code", "commodity_code", "hs_regime", "exporter_code", "year"],
         update_cols=[
+            "exporter_type",
             "world_exports_usd",
             "exports_to_importer_usd",
             "divertible_base_usd",
+            "exporter_rank",
+            "world_export_share",
+            "cumulative_world_share",
             "availability_status",
             "is_reexport_hub",
+            "is_existing_supplier",
             "in_top90_pool",
+            "in_dynamic_top90",
+            "supplier_label",
             "config_hash",
         ],
         rows=rows,
@@ -1194,6 +1334,7 @@ def reconstruct_simulation_inputs_from_db(engine: Engine) -> pd.DataFrame:
                 {
                     "exporter_code": ec,
                     "exporter_iso3": countries[ec],
+                    "exporter_type": str(r.exporter_type),
                     "world_exports_usd": None
                     if pd.isna(r.world_exports_usd)
                     else float(r.world_exports_usd),
@@ -1203,10 +1344,19 @@ def reconstruct_simulation_inputs_from_db(engine: Engine) -> pd.DataFrame:
                     "divertible_base_usd": None
                     if pd.isna(r.divertible_base_usd)
                     else float(r.divertible_base_usd),
+                    "exporter_rank": None if pd.isna(r.exporter_rank) else int(r.exporter_rank),
+                    "world_export_share": None
+                    if pd.isna(r.world_export_share)
+                    else float(r.world_export_share),
+                    "cumulative_world_share": None
+                    if pd.isna(r.cumulative_world_share)
+                    else float(r.cumulative_world_share),
                     "availability_status": str(r.availability_status),
                     "is_reexport_hub": bool(r.is_reexport_hub),
                     "in_top90_pool": bool(r.in_top90_pool),
+                    "in_dynamic_top90": bool(getattr(r, "in_dynamic_top90", False)),
                     "is_existing_supplier": ec in existing_sets.get(key, set()),
+                    "supplier_label": str(r.supplier_label),
                 }
             )
 

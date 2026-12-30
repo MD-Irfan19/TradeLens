@@ -1,5 +1,6 @@
 """Pandera DataFrame validation schemas shared across Bronze, Silver, Gold, and Quality."""
 
+import pandas as pd
 import pandera.pandas as pa
 from pandera.pandas import Check, Column, DataFrameSchema
 
@@ -134,7 +135,10 @@ GOLD_DEPENDENCY_SCHEMA = DataFrameSchema(
         "import_value_usd": Column(float, Check.ge(0.0), nullable=True, coerce=True),
         "net_weight_kg": Column(float, Check.ge(0.0), nullable=True, coerce=True),
         "share": Column(float, Check.in_range(0.0, 1.0001), nullable=True, coerce=True),
-        "rank": Column(int, Check.ge(1), nullable=False, coerce=True),
+        "rank": Column(pd.Int64Dtype(), Check.ge(1), nullable=True, coerce=True),
+        "observation_status": Column(
+            str, Check.isin(["active", "zero_reported", "unavailable"]), nullable=False
+        ),
         "is_reexport_hub": Column(bool, nullable=False, coerce=True),
         "processing_version": Column(str, nullable=False),
         "config_hash": Column(str, nullable=False),
@@ -156,6 +160,8 @@ GOLD_CONCENTRATION_SCHEMA = DataFrameSchema(
         "top1_share": Column(float, Check.in_range(0.0, 1.0001), nullable=True, coerce=True),
         "top3_share": Column(float, Check.in_range(0.0, 1.0001), nullable=True, coerce=True),
         "supplier_count": Column(int, Check.ge(0), nullable=False, coerce=True),
+        "missing_supplier_count": Column(int, Check.ge(0), nullable=False, coerce=True),
+        "reported_zero_count": Column(int, Check.ge(0), nullable=False, coerce=True),
         "processing_version": Column(str, nullable=False),
         "config_hash": Column(str, nullable=False),
         "pipeline_run_id": Column(str, nullable=False),
@@ -175,8 +181,10 @@ GOLD_TRENDS_SCHEMA = DataFrameSchema(
         "year": Column(int, Check.in_range(1990, 2100), nullable=False, coerce=True),
         "import_value_usd": Column(float, Check.ge(0.0), nullable=True, coerce=True),
         "share": Column(float, Check.in_range(0.0, 1.0001), nullable=True, coerce=True),
+        "rank": Column(pd.Int64Dtype(), Check.ge(1), nullable=True, coerce=True),
         "yoy_growth": Column(float, nullable=True, coerce=True),
         "share_change": Column(float, Check.in_range(-1.0001, 1.0001), nullable=True, coerce=True),
+        "rank_change": Column(pd.Int64Dtype(), nullable=True, coerce=True),
         "entry_exit_flag": Column(
             str, Check.isin(["initial", "continuing", "entry", "exit"]), nullable=False
         ),
@@ -197,10 +205,18 @@ GOLD_EXPORTERS_SCHEMA = DataFrameSchema(
         "hs_regime": Column(str, nullable=False),
         "exporter_code": Column(int, Check.gt(0), nullable=False, coerce=True),
         "exporter_iso3": Column(str, nullable=False),
+        "exporter_type": Column(str, Check.isin(["country", "special"]), nullable=False),
         "year": Column(int, Check.in_range(1990, 2100), nullable=False, coerce=True),
         "world_exports_usd": Column(float, Check.ge(0.0), nullable=True, coerce=True),
         "exports_to_importer_usd": Column(float, Check.ge(0.0), nullable=True, coerce=True),
         "divertible_base_usd": Column(float, Check.ge(0.0), nullable=True, coerce=True),
+        "exporter_rank": Column(pd.Int64Dtype(), Check.ge(1), nullable=True, coerce=True),
+        "world_export_share": Column(
+            float, Check.in_range(0.0, 1.0001), nullable=True, coerce=True
+        ),
+        "cumulative_world_share": Column(
+            float, Check.in_range(0.0, 1.0001), nullable=True, coerce=True
+        ),
         "availability_status": Column(
             str,
             Check.isin(
@@ -216,7 +232,16 @@ GOLD_EXPORTERS_SCHEMA = DataFrameSchema(
             nullable=False,
         ),
         "is_reexport_hub": Column(bool, nullable=False, coerce=True),
+        "is_existing_supplier": Column(bool, nullable=False, coerce=True),
         "in_top90_pool": Column(bool, nullable=False, coerce=True),
+        "in_dynamic_top90": Column(bool, nullable=False, coerce=True),
+        "supplier_label": Column(
+            str,
+            Check.isin(
+                ["existing_supplier", "potential_supplier", "reexport_hub", "disrupted", "excluded"]
+            ),
+            nullable=False,
+        ),
         "processing_version": Column(str, nullable=False),
         "config_hash": Column(str, nullable=False),
         "pipeline_run_id": Column(str, nullable=False),

@@ -302,9 +302,17 @@ class SupplierMetric(Base):
         CheckConstraint("share IS NULL OR (share >= 0 AND share <= 1.0001)", name="ck_sm_share"),
         CheckConstraint("hhi IS NULL OR (hhi >= 0 AND hhi <= 10000.0001)", name="ck_sm_hhi"),
         CheckConstraint(
-            "entry_exit_flag IN ('initial', 'continuing', 'entry', 'exit', 'empty_slice')",
+            "entry_exit_flag IN ('initial', 'continuing', 'entry', 'exit', "
+            "'empty_slice', 'zero_reported', 'unavailable')",
             name="ck_sm_entry_exit",
         ),
+        CheckConstraint(
+            "observation_status IN "
+            "('active', 'zero_reported', 'unavailable', 'exit', 'empty_slice')",
+            name="ck_sm_obs_status",
+        ),
+        CheckConstraint("missing_supplier_count >= 0", name="ck_sm_miss_sup_nonneg"),
+        CheckConstraint("reported_zero_count >= 0", name="ck_sm_zero_sup_nonneg"),
         Index("ix_sm_imp_cmd_yr", "importer_code", "commodity_code", "year"),
         Index(
             "uq_sm_empty_slice",
@@ -341,7 +349,11 @@ class SupplierMetric(Base):
     supplier_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     yoy_growth: Mapped[float | None] = mapped_column(Numeric(18, 8), nullable=True)
     share_change: Mapped[float | None] = mapped_column(Numeric(12, 8), nullable=True)
+    rank_change: Mapped[int | None] = mapped_column(Integer, nullable=True)
     entry_exit_flag: Mapped[str] = mapped_column(String(16), nullable=False)
+    observation_status: Mapped[str] = mapped_column(String(24), nullable=False, default="active")
+    missing_supplier_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reported_zero_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     volatility: Mapped[float | None] = mapped_column(Numeric(18, 8), nullable=True)
     is_reexport_hub: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     processing_version: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -368,7 +380,44 @@ class GlobalExporterMetric(Base):
             "divertible_base_usd IS NULL OR divertible_base_usd >= 0",
             name="ck_gem_div_base_nonneg",
         ),
+        CheckConstraint(
+            "exporter_type IN ('country', 'special')",
+            name="ck_gem_exp_type",
+        ),
+        CheckConstraint(
+            "exporter_rank IS NULL OR exporter_rank >= 1",
+            name="ck_gem_exp_rank",
+        ),
+        CheckConstraint(
+            "world_export_share IS NULL OR "
+            "(world_export_share >= 0 AND world_export_share <= 1.0001)",
+            name="ck_gem_world_share",
+        ),
+        CheckConstraint(
+            "cumulative_world_share IS NULL OR "
+            "(cumulative_world_share >= 0 AND cumulative_world_share <= 1.0001)",
+            name="ck_gem_cum_share",
+        ),
+        CheckConstraint(
+            "supplier_label IN ('existing_supplier', 'potential_supplier', "
+            "'reexport_hub', 'disrupted', 'excluded')",
+            name="ck_gem_supplier_label",
+        ),
         Index("ix_gem_imp_cmd_yr", "importer_code", "commodity_code", "year"),
+        Index(
+            "ix_gem_imp_cmd_yr_lbl",
+            "importer_code",
+            "commodity_code",
+            "year",
+            "supplier_label",
+        ),
+        Index(
+            "ix_gem_imp_cmd_yr_dyn90",
+            "importer_code",
+            "commodity_code",
+            "year",
+            "in_dynamic_top90",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -382,13 +431,22 @@ class GlobalExporterMetric(Base):
     exporter_code: Mapped[int] = mapped_column(
         Integer, ForeignKey("countries.country_code"), nullable=False, index=True
     )
+    exporter_type: Mapped[str] = mapped_column(String(32), nullable=False, default="country")
     year: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     world_exports_usd: Mapped[float | None] = mapped_column(Numeric(20, 4), nullable=True)
     exports_to_importer_usd: Mapped[float | None] = mapped_column(Numeric(20, 4), nullable=True)
     divertible_base_usd: Mapped[float | None] = mapped_column(Numeric(20, 4), nullable=True)
+    exporter_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    world_export_share: Mapped[float | None] = mapped_column(Numeric(12, 8), nullable=True)
+    cumulative_world_share: Mapped[float | None] = mapped_column(Numeric(12, 8), nullable=True)
     availability_status: Mapped[str] = mapped_column(String(64), nullable=False)
     is_reexport_hub: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_existing_supplier: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     in_top90_pool: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    in_dynamic_top90: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    supplier_label: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="potential_supplier"
+    )
     processing_version: Mapped[str] = mapped_column(String(32), nullable=False)
     config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     pipeline_run_id: Mapped[str] = mapped_column(

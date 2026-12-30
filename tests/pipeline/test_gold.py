@@ -378,10 +378,19 @@ def test_gold_empty_active_suppliers_produces_null_hhi_never_zero(tmp_path: Path
     datasets, _ = run_gold_processing(
         settings, ctx, pipeline_run_id="gold-empty", use_spark=False, silver_trade_df=silver_df
     )
+    dep = datasets["dependency"]
+    assert len(dep) == 1
+    assert dep.iloc[0]["observation_status"] == "unavailable"
+    assert pd.isna(dep.iloc[0]["import_value_usd"])
+    assert pd.isna(dep.iloc[0]["share"])
+    assert pd.isna(dep.iloc[0]["rank"])
+
     conc = datasets["concentration"]
     assert len(conc) == 1
     row = conc.iloc[0]
     assert row["supplier_count"] == 0
+    assert row["missing_supplier_count"] == 1
+    assert row["reported_zero_count"] == 0
     assert pd.isna(row["hhi"])
     assert pd.isna(row["top1_share"])
     assert pd.isna(row["top3_share"])
