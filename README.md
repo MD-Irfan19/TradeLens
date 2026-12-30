@@ -8,6 +8,9 @@ Global trade dependency analytics, capacity-constrained disruption simulation, a
 - [IMPLEMENTATION_PLAN.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/IMPLEMENTATION_PLAN.md)
 - [PHASE_1_FEASIBILITY_REPORT.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/reports/PHASE_1_FEASIBILITY_REPORT.md)
 - [PHASE_2_INGESTION_REPORT.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/reports/PHASE_2_INGESTION_REPORT.md)
+- [PHASE_3_VERIFICATION_REPORT.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/reports/PHASE_3_VERIFICATION_REPORT.md)
+- [data_dictionary.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/data_dictionary.md)
+- [database_schema.md](file:///c:/Users/irfan/OneDrive/Desktop/TradeLens/docs/database_schema.md)
 
 ## Environment Setup
 
@@ -58,12 +61,35 @@ Execute pending or partial requests safely (resumes from persistent checkpoints,
 .\.venv\Scripts\python.exe scripts\run_ingestion.py --retry-failed
 ```
 
+## Phase 3 Pipeline & PostgreSQL Usage
+
+Phase 3 processes the immutable Bronze archives into structured Parquet (`data/bronze/parquet/`, `data/silver/`, `data/gold/`) and loads PostgreSQL idempotently without external API calls. On Windows with global Java 25, set process-scoped `JAVA_HOME` (JDK 21 LTS), `HADOOP_HOME`, and `SPARK_LOCAL_IP=127.0.0.1` for Spark stages.
+
+```powershell
+# Dry-run validation (config, Bronze archives, and existing Parquet schemas)
+.\.venv\Scripts\python.exe scripts\run_pipeline.py --dry-run --json
+
+# Run full Bronze -> Silver (Rules 1-9) -> Gold (6 datasets) pipeline in local PySpark mode
+$env:JAVA_HOME = 'C:\Program Files\Eclipse Adoptium\jdk-21.0.13.10002-hotspot'
+$env:HADOOP_HOME = 'C:\hadoop\hadoop-3.4.2'
+$env:SPARK_LOCAL_IP = '127.0.0.1'
+$env:PATH = "$env:JAVA_HOME\bin;$env:HADOOP_HOME\bin;$env:PATH"
+.\.venv\Scripts\python.exe scripts\run_pipeline.py --stage full --json
+
+# Run individual stage or quality report regeneration only
+.\.venv\Scripts\python.exe scripts\run_pipeline.py --stage quality
+
+# Apply Alembic migrations and bulk-load Silver/Gold datasets idempotently into PostgreSQL
+.\.venv\Scripts\python.exe scripts\load_database.py --json
+```
+
 ## Verification & Quality Checks
 
 ```powershell
 .\.venv\Scripts\ruff.exe check .
 .\.venv\Scripts\ruff.exe format --check src tests scripts
 .\.venv\Scripts\python.exe -m pytest -v
+.\.venv\Scripts\python.exe -m pytest -m spark -v
 .\.venv\Scripts\python.exe scripts\check_reconciliation.py
 .\.venv\Scripts\python.exe scripts\phase1_global_export_coverage.py
 .\.venv\Scripts\python.exe scripts\phase1_4_compatibility_checks.py

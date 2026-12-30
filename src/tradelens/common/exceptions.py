@@ -79,3 +79,19 @@ class IngestionConfigError(TradeLensError):
 
 class CheckpointError(TradeLensError):
     """Raised on corrupted checkpoint state or concurrent single-process lock conflicts."""
+
+
+class BronzeProcessingError(TradeLensError):
+    """Raised when Bronze JSON or sidecar metadata validation fails strictly."""
+
+
+class DataQualityError(TradeLensError):
+    """Raised when Silver data quality processing encounters a fatal schema or config error."""
+
+
+class PipelineError(TradeLensError):
+    """Raised when Bronze/Silver/Gold pipeline execution fails."""
+
+
+class DatabaseLoadError(TradeLensError):
+    """Raised when PostgreSQL schema migration, validation, or bulk loading fails."""
